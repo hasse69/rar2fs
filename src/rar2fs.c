@@ -2738,6 +2738,12 @@ static int listrar(const char *path, struct dir_entry_list **buffer,
                                         ret = 1;
                                 continue;
                         }
+                        /* ERAR_EOPEN can be returned before any header was
+                         * read, e.g. when listing starts in a middle volume
+                         * and the switch to the next volume fails. 'arc' is
+                         * then still NULL and there is nothing to add. */
+                        if (!arc)
+                                break;
                 }
 
                 char *mp;
