@@ -24,7 +24,9 @@
 # 	seek-length = <n>
 # 	password = "<password>"
 # 	save-eof = [true|false]
-#       alias = <"filename","alias">
+# 	no-eof-probe = [true|false]
+# 	no-jump-probe = [true|false]
+# 	alias = <"filename","alias">
 #
 # The optional path format of the archive specifier is an absolute path
 # relative to the mount point root and not the source folder. For volumes
@@ -43,7 +45,10 @@
 #[example1.rar]
 #	# Set seek length to 10
 #	seek-length = 10
-#	alias = "/original_name","/alias_name"
+# 	# Disable the fabricated-data probe fallbacks
+# 	no-eof-probe = true
+# 	no-jump-probe = true
+# 	alias = "/original_name","/alias_name"
 #
 # Example archive #2 (default seek length, password)
 #[example2.rar]
