@@ -191,6 +191,110 @@ struct extract_cb_arg {
 };
 
 static int extract_index(const char *, const struct filecache_entry *, off_t);
+
+/*
+ * popen_() forks a child that runs libunrar. The child of a multi-threaded
+ * process may only call async-signal-safe functions, and libunrar does not
+ * stick to those: it calls localtime() and mktime(), which take glibc's
+ * timezone lock. If another thread is inside such a call at the moment of
+ * fork(), the child inherits the lock in its locked state and blocks on it
+ * forever, and the read waiting for its data never returns (issue #214).
+ *
+ * So every call into libunrar, and every call of our own that takes the same
+ * lock (mktime(), syslog()), holds unrar_lock for reading, and fork() runs
+ * with it held for writing: no other thread is inside one of them at that
+ * moment. It is held for one call at a time and never nested. The child does
+ * not use it (it is the only thread there).
+ */
+static pthread_rwlock_t unrar_lock;
+static int unrar_lock_off;
+
+static void unrar_lock_init(void)
+{
+        pthread_rwlockattr_t attr;
+
+        pthread_rwlockattr_init(&attr);
+#ifdef __GLIBC__
+        /* glibc lets readers overtake a waiting writer by default; with
+         * archives being listed all the time fork() could wait for ever. */
+        pthread_rwlockattr_setkind_np(&attr,
+                        PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+#endif
+        pthread_rwlock_init(&unrar_lock, &attr);
+        pthread_rwlockattr_destroy(&attr);
+}
+
+static void unrar_enter(void)
+{
+        if (!unrar_lock_off)
+                pthread_rwlock_rdlock(&unrar_lock);
+}
+
+static void unrar_leave(void)
+{
+        if (!unrar_lock_off)
+                pthread_rwlock_unlock(&unrar_lock);
+}
+
+static HANDLE rar_open_archive_ex(struct RAROpenArchiveDataEx *d)
+{
+        HANDLE h;
+
+        unrar_enter();
+        h = RAROpenArchiveEx(d);
+        unrar_leave();
+        return h;
+}
+
+static int rar_close_archive(HANDLE h)
+{
+        int ret;
+
+        unrar_enter();
+        ret = RARCloseArchive(h);
+        unrar_leave();
+        return ret;
+}
+
+static int rar_read_header_ex(HANDLE h, struct RARHeaderDataEx *d)
+{
+        int ret;
+
+        unrar_enter();
+        ret = RARReadHeaderEx(h, d);
+        unrar_leave();
+        return ret;
+}
+
+static int rar_process_file(HANDLE h, int op, char *path, char *name)
+{
+        int ret;
+
+        unrar_enter();
+        ret = RARProcessFile(h, op, path, name);
+        unrar_leave();
+        return ret;
+}
+
+static int rar_list_archive_ex(HANDLE h, RARArchiveDataEx **n)
+{
+        int ret;
+
+        unrar_enter();
+        ret = RARListArchiveEx(h, n);
+        unrar_leave();
+        return ret;
+}
+
+static void rar_get_file_info(HANDLE h, const char *name, struct RARWcb *wcb)
+{
+        unrar_enter();
+        RARGetFileInfo(h, name, wcb);
+        unrar_leave();
+}
+
+#define syslog_(...) \
+        do { unrar_enter(); syslog(__VA_ARGS__); unrar_leave(); } while (0)
 static int preload_index(struct iob *, const char *);
 
 #if RARVER_MAJOR > 4
@@ -746,7 +850,7 @@ static int __stop_child(pid_t pid)
 static FILE *popen_(struct filecache_entry *entry_p, pid_t *cpid)
 {
         int fd = -1;
-        int pfd[2] = {-1,};
+        int pfd[2] = {-1, -1};
 
         pid_t pid;
         int ret;
@@ -761,26 +865,41 @@ static FILE *popen_(struct filecache_entry *entry_p, pid_t *cpid)
                 entry_p->flags.dry_run_done = 1;
         }
 
+        /*
+         * The write lock (see unrar_lock) keeps every other thread out of
+         * libunrar, mktime() and syslog() while fork() runs. It also covers
+         * pipe() up to closing our copy of the write end: a child forked by
+         * another thread in between would inherit that write end and keep
+         * it open as long as it runs, and the reader of this pipe would then
+         * never see EOF after our own child has finished.
+         */
+        pthread_rwlock_wrlock(&unrar_lock);
         if (pipe(pfd) == -1) {
+                pthread_rwlock_unlock(&unrar_lock);
                 perror("pipe");
                 goto error;
         }
 
         pid = fork();
         if (pid == 0) {
+                unrar_lock_off = 1;
                 setpgid(getpid(), 0);
                 close(pfd[0]);  /* Close unused read end */
                 ret = extract_rar(entry_p->rar_p, entry_p->file_p,
                                   (void *)(uintptr_t)pfd[1]);
                 close(pfd[1]);
                 _exit(ret);
-        } else if (pid < 0) {
-                /* The fork failed. */
-                goto error;
         }
 
         /* This is the parent process. */
-        close(pfd[1]);          /* Close unused write end */
+        if (pid > 0) {
+                close(pfd[1]);  /* Close unused write end */
+                pfd[1] = -1;
+        }
+        pthread_rwlock_unlock(&unrar_lock);
+        if (pid < 0)            /* The fork failed. */
+                goto error;
+
         *cpid = pid;
         return fdopen(pfd[0], "r");
 
@@ -978,7 +1097,7 @@ static int __RARVolNameToFirstName(char *arch, int vtype)
         for (;;) {
                 d.ArcName = (char *)arch;   /* Horrible cast! But hey... it is the API! */
                 d.UserData = (LPARAM)arch;
-                h = RAROpenArchiveEx(&d);
+                h = rar_open_archive_ex(&d);
                 if (d.OpenResult) {
                         ret = -1;
                         goto out;
@@ -1002,16 +1121,16 @@ static int __RARVolNameToFirstName(char *arch, int vtype)
                 for (z = 1, i = len - 1; i >= 0; i--, z *= 10)
                         arch[pos + i] = 48 + ((vol / z) % 10);
 
-                RARCloseArchive(h);
+                rar_close_archive(h);
         }
 
-        if (RARReadHeaderEx(h, &header))
+        if (rar_read_header_ex(h, &header))
                 ret = -1;
 
 out:
         free(s_orig);
         if (h)
-                RARCloseArchive(h);
+                rar_close_archive(h);
         return ret;
 }
 
@@ -1792,7 +1911,7 @@ static int is_first_volume_by_name(const char *arch)
         memset(&d, 0, sizeof(RAROpenArchiveDataEx));
         d.ArcName = (char *)arch;   /* Horrible cast! But hey... it is the API! */
         d.OpenMode = RAR_OM_LIST;
-        HANDLE hdl = RAROpenArchiveEx(&d);
+        HANDLE hdl = rar_open_archive_ex(&d);
         int first = 0;
 
         /* Check for fault */
@@ -1804,7 +1923,7 @@ static int is_first_volume_by_name(const char *arch)
                 first = 1;
 
 out:
-        RARCloseArchive(hdl);
+        rar_close_archive(hdl);
 
         return first;
 }
@@ -1836,12 +1955,12 @@ static int collect_files(const char *arch)
         if (!arch_)
                 return -ERAR_NO_MEMORY;
 
-        h = RAROpenArchiveEx(&d);
+        h = rar_open_archive_ex(&d);
 
         /* Check for fault */
         if (d.OpenResult != ERAR_SUCCESS) {
                 if (h)
-                        RARCloseArchive(h);
+                        rar_close_archive(h);
                 free(arch_);
                 return -d.OpenResult;
         }
@@ -1852,21 +1971,21 @@ static int collect_files(const char *arch)
                         free(arch_);
                         return -ERAR_EOPEN;
                 }
-                RARCloseArchive(h);
+                rar_close_archive(h);
                 d.ArcName = (char *)arch_;
-                h = RAROpenArchiveEx(&d);
+                h = rar_open_archive_ex(&d);
 
                 /* Check for fault */
                 if (d.OpenResult != ERAR_SUCCESS) {
                         if (h)
-                                RARCloseArchive(h);
+                                rar_close_archive(h);
                         free(arch_);
                         return -d.OpenResult;
                 }
         }
 
         RARArchiveDataEx *arc = NULL;
-        int dll_result = RARListArchiveEx(h, &arc);
+        int dll_result = rar_list_archive_ex(h, &arc);
         if (dll_result != ERAR_SUCCESS) {
                 if (dll_result == ERAR_EOPEN && arc)
                         dll_result = ERAR_SUCCESS;
@@ -1875,7 +1994,7 @@ static int collect_files(const char *arch)
         }
         if (dll_result != ERAR_SUCCESS && dll_result != ERAR_END_ARCHIVE) {
                 RARFreeArchiveDataEx(&arc);
-                RARCloseArchive(h);
+                rar_close_archive(h);
                 free(arch_);
                 return -dll_result;
         }
@@ -1888,7 +2007,7 @@ static int collect_files(const char *arch)
                 dll_result = extract_rar(arch_, arc->hdr.FileName, NULL);
                 if (dll_result != ERAR_SUCCESS && dll_result != ERAR_UNKNOWN) {
                         RARFreeArchiveDataEx(&arc);
-                        RARCloseArchive(h);
+                        rar_close_archive(h);
                         free(arch_);
                         return -dll_result;
                 }
@@ -1896,24 +2015,24 @@ static int collect_files(const char *arch)
 
 skip_file_check:
         RARFreeArchiveDataEx(&arc);
-        RARCloseArchive(h);
+        rar_close_archive(h);
 
         list = arch_list;
         dir_list_open(list);
 
         /* Let libunrar deal with the collection of volume parts */
         if (d.Flags & ROADF_VOLUME) {
-                h = RAROpenArchiveEx(&d);
+                h = rar_open_archive_ex(&d);
 
                 /* Check for fault */
                 if (d.OpenResult != ERAR_SUCCESS) {
                         if (h)
-                                RARCloseArchive(h);
+                                rar_close_archive(h);
                         free(arch_);
                         return -d.OpenResult;
                 }
                 while (1) {
-                        dll_result = RARReadHeaderEx(h, &header);
+                        dll_result = rar_read_header_ex(h, &header);
                         if (dll_result != ERAR_SUCCESS) {
                                 if (dll_result == ERAR_END_ARCHIVE)
                                         dll_result = ERAR_SUCCESS;
@@ -1921,11 +2040,11 @@ skip_file_check:
                                         dll_result = ERAR_EOPEN;
                                 break;
                         }
-                        (void)RARProcessFile(h, RAR_SKIP, NULL, NULL);
+                        (void)rar_process_file(h, RAR_SKIP, NULL, NULL);
                         list = dir_entry_add(list, header.ArcName, NULL,
                                              DIR_E_NRM);
                 }
-                RARCloseArchive(h);
+                rar_close_archive(h);
         } else {
                 (void)dir_entry_add(list, arch_, NULL, DIR_E_NRM);
                 dll_result = ERAR_SUCCESS;
@@ -2028,21 +2147,21 @@ static int extract_index(const char *path, const struct filecache_entry *entry_p
                 goto index_error;
         lseek(eofd.fd, sizeof(struct idx_head), SEEK_SET);
 
-        hdl = RAROpenArchiveEx(&d);
+        hdl = rar_open_archive_ex(&d);
         if (!hdl || d.OpenResult)
                 goto index_error;
 
         header.CmtBufSize = 0;
         while (1) {
-                if (RARReadHeaderEx(hdl, &header))
+                if (rar_read_header_ex(hdl, &header))
                         break;
                 /* We won't extract subdirs */
                 if (IS_RAR_DIR(&header) ||
                         strcmp(header.FileName, entry_p->file_p)) {
-                                if (RARProcessFile(hdl, RAR_SKIP, NULL, NULL))
+                                if (rar_process_file(hdl, RAR_SKIP, NULL, NULL))
                                         break;
                 } else {
-                        e = RARProcessFile(hdl, RAR_TEST, NULL, NULL);
+                        e = rar_process_file(hdl, RAR_TEST, NULL, NULL);
                         if (!e) {
                                 head.offset = offset;
                                 head.size = eofd.size;
@@ -2058,7 +2177,7 @@ index_error:
         if (eofd.fd != -1)
                 close(eofd.fd);
         if (hdl)
-                RARCloseArchive(hdl);
+                rar_close_archive(hdl);
         return e ? -1 : 0;
 }
 
@@ -2136,20 +2255,20 @@ static int extract_rar(char *arch, const char *file, void *arg)
         d.UserData = (LPARAM)&cb_arg;
         struct RARHeaderDataEx header;
         memset(&header, 0, sizeof(header));
-        HANDLE hdl = RAROpenArchiveEx(&d);
+        HANDLE hdl = rar_open_archive_ex(&d);
         if (d.OpenResult)
                 goto extract_error;
 
         header.CmtBufSize = 0;
         while (1) {
-                if (RARReadHeaderEx(hdl, &header))
+                if (rar_read_header_ex(hdl, &header))
                         break;
                 /* We won't extract subdirs */
                 if (IS_RAR_DIR(&header) || strcmp(header.FileName, file)) {
-                        if (RARProcessFile(hdl, RAR_SKIP, NULL, NULL))
+                        if (rar_process_file(hdl, RAR_SKIP, NULL, NULL))
                                 break;
                 } else {
-                        ret = RARProcessFile(hdl, RAR_TEST, NULL, NULL);
+                        ret = rar_process_file(hdl, RAR_TEST, NULL, NULL);
                         break;
                 }
         }
@@ -2157,7 +2276,7 @@ static int extract_rar(char *arch, const char *file, void *arg)
 extract_error:
 
         if (hdl)
-                RARCloseArchive(hdl);
+                rar_close_archive(hdl);
 
         return ret;
 }
@@ -2196,7 +2315,7 @@ static uint64_t extract_file_size(char *arch, const char *file)
         d.UserData = (LPARAM)arch;
         struct RARHeaderDataEx header;
         memset(&header, 0, sizeof(header));
-        HANDLE hdl = RAROpenArchiveEx(&d);
+        HANDLE hdl = rar_open_archive_ex(&d);
         uint64_t size = 0;
 
         if (d.OpenResult)
@@ -2204,7 +2323,7 @@ static uint64_t extract_file_size(char *arch, const char *file)
 
         header.CmtBufSize = 0;
         while (1) {
-                if (RARReadHeaderEx(hdl, &header))
+                if (rar_read_header_ex(hdl, &header))
                         break;
                 if (!strcmp(header.FileName, file)) {
                         /* Since some archives seems to have corrupt information
@@ -2221,13 +2340,13 @@ static uint64_t extract_file_size(char *arch, const char *file)
                                 break;
                         }
                 }
-                if (RARProcessFile(hdl, RAR_SKIP, NULL, NULL))
+                if (rar_process_file(hdl, RAR_SKIP, NULL, NULL))
                         break;
         }
 
 out:
         if (hdl)
-                RARCloseArchive(hdl);
+                rar_close_archive(hdl);
 
         return size;
 }
@@ -2347,7 +2466,9 @@ static void set_rarstats(struct filecache_entry *entry_p, RARArchiveDataEx *arc,
                 t.tm_mon = dos_time->month - 1;
                 t.tm_year = (1980 + dos_time->year) - 1900;
                 t.tm_isdst=-1;
+                unrar_enter();
                 entry_p->stat.st_atime = mktime(&t);
+                unrar_leave();
                 entry_p->stat.st_mtime = entry_p->stat.st_atime;
                 entry_p->stat.st_ctime = entry_p->stat.st_atime;
 
@@ -2746,19 +2867,19 @@ static int listrar(const char *path, struct dir_entry_list **buffer,
         d.OpenMode = RAR_OM_LIST_INCSPLIT;
         d.Callback = list_callback_noswitch;
         d.UserData = (LPARAM)arch;
-        HANDLE hdl = RAROpenArchiveEx(&d);
+        HANDLE hdl = rar_open_archive_ex(&d);
 
         /* Check for fault */
         if (d.OpenResult) {
                 if (hdl)
-                        RARCloseArchive(hdl);
+                        rar_close_archive(hdl);
                 return d.OpenResult;
         }
 
         if (d.Flags & ROADF_ENCHEADERS) {
-                RARCloseArchive(hdl);
+                rar_close_archive(hdl);
                 d.Callback = list_callback;
-                hdl = RAROpenArchiveEx(&d);
+                hdl = rar_open_archive_ex(&d);
                 if (final)
                         *final = 1;
         }
@@ -2790,7 +2911,7 @@ static int listrar(const char *path, struct dir_entry_list **buffer,
 
         int dll_result = ERAR_SUCCESS;
         while (dll_result == ERAR_SUCCESS) {
-                if ((dll_result = RARListArchiveEx(hdl, &arc))) {
+                if ((dll_result = rar_list_archive_ex(hdl, &arc))) {
                         if (dll_result != ERAR_EOPEN) {
                                 if (dll_result != ERAR_END_ARCHIVE)
                                         ret = 1;
@@ -2916,7 +3037,7 @@ cache_hit:
 
 out:
         RARFreeArchiveDataEx(&arc);
-        RARCloseArchive(hdl);
+        rar_close_archive(hdl);
         free(tmp1);
 
         return ret;
@@ -3849,7 +3970,7 @@ static int preload_index(struct iob *buf, const char *path)
                 return -1;
         }
         if (ntohs(h->version) == 0) {
-                syslog(LOG_INFO, "preloaded index header version 0 not supported");
+                syslog_(LOG_INFO, "preloaded index header version 0 not supported");
                 munmap((void *)h, sizeof(struct idx_head));
                 close(fd);
                 return -1;
@@ -3873,7 +3994,7 @@ static int preload_index(struct iob *buf, const char *path)
         }
         NO_UNUSED_RESULT read(fd, buf->idx.data_p, sizeof(struct idx_head));
         if (ntohs(buf->idx.data_p->head.version) == 0) {
-                syslog(LOG_INFO, "preloaded index header version 0 not supported");
+                syslog_(LOG_INFO, "preloaded index header version 0 not supported");
                 close(fd);
                 return -1;
         }
@@ -3983,17 +4104,17 @@ static int extract_rar_file_info(struct filecache_entry *entry_p, struct RARWcb 
         d.OpenMode = RAR_OM_LIST;
         d.Callback = list_callback;
         d.UserData = (LPARAM)entry_p->rar_p;
-        HANDLE hdl = RAROpenArchiveEx(&d);
+        HANDLE hdl = rar_open_archive_ex(&d);
 
         /* Check for fault */
         if (d.OpenResult) {
                 if (hdl)
-                        RARCloseArchive(hdl);
+                        rar_close_archive(hdl);
                 return 0;
         }
 
-        RARGetFileInfo(hdl, entry_p->file_p, wcb);
-        RARCloseArchive(hdl);
+        rar_get_file_info(hdl, entry_p->file_p, wcb);
+        rar_close_archive(hdl);
 
         return 0;
 }
@@ -4420,7 +4541,7 @@ static void *warmup_task(void *data)
 
         pthread_detach(pthread_self());
 
-        syslog(LOG_DEBUG, "cache warmup started");
+        syslog_(LOG_DEBUG, "cache warmup started");
         gettimeofday(&t1, NULL);
 
         walkpath(dir, strlen(dir));
@@ -4432,7 +4553,7 @@ static void *warmup_task(void *data)
 
         if (!warmup_cancelled) {
                 gettimeofday(&t2, NULL);
-                syslog(LOG_DEBUG, "cache warmup completed after %d seconds",
+                syslog_(LOG_DEBUG, "cache warmup completed after %d seconds",
                        (int)(t2.tv_sec - t1.tv_sec));
         }
 
@@ -5803,6 +5924,8 @@ static int rar2fs_opt_proc(void *data, const char *arg, int key,
 int main(int argc, char *argv[])
 {
         int res = 0;
+
+        unrar_lock_init();
 
 #ifdef HAVE_UMASK
         umask_ = umask(0);
