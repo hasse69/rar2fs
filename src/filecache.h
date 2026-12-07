@@ -59,7 +59,9 @@ struct filecache_entry {
                         unsigned int vsize_fixup_needed:1;
                         unsigned int encrypted:1;
                         unsigned int vsize_resolved:1;
-                        unsigned int :21;
+                        unsigned int no_eof_probe:1;
+                        unsigned int no_jump_probe:1;
+                        unsigned int :18;
                         unsigned int unresolved:1;
                         unsigned int dry_run_done:1;
                         unsigned int check_atime:1;
@@ -73,7 +75,9 @@ struct filecache_entry {
                         unsigned int check_atime:1;
                         unsigned int dry_run_done:1;
                         unsigned int unresolved:1;
-                        unsigned int :21;
+                        unsigned int no_jump_probe:1;
+                        unsigned int no_eof_probe:1;
+                        unsigned int :18;
                         unsigned int vsize_resolved:1;
                         unsigned int encrypted:1;
                         unsigned int vsize_fixup_needed:1;
